@@ -9,7 +9,8 @@ Modes
   Issue Detector  paste an error, log, stack trace or code, get cause + fix + prevention
 
 Memory
-  - Every chat is saved to chat_memory.json next to this file (turn off in Settings).
+  - Every chat is saved to chat_memory.json next to this file (turn off in Settings, or set
+    AI_ASSISTANT_PERSIST = "0" in env/secrets to make "off" the default on shared deployments).
   - Recent messages are sent to the model as-is; older ones are folded into a running
     summary so long conversations stay inside free-tier limits.
 
@@ -61,6 +62,24 @@ CHUNK_SIZE = 1000
 MAX_DOC_CHARS = 300000
 DATA_FILE = Path(os.environ.get("AI_ASSISTANT_DATA",
                                 Path(__file__).with_name("chat_memory.json")))
+
+
+
+def _persist_default():
+    """Saving chats to disk is on by default; set AI_ASSISTANT_PERSIST=0 (env var or
+    Streamlit secret) on a shared or public deployment to turn it off by default."""
+    val = None
+    try:
+        if "AI_ASSISTANT_PERSIST" in st.secrets:
+            val = str(st.secrets["AI_ASSISTANT_PERSIST"])
+    except Exception:
+        pass
+    if val is None:
+        val = os.environ.get("AI_ASSISTANT_PERSIST", "1")
+    return val.strip().lower() not in ("0", "false", "no", "off")
+
+
+PERSIST_DEFAULT = _persist_default()
 
 MODES = ["Ask", "Summarize", "Write", "Document Q&A", "Issue Detector"]
 
@@ -132,6 +151,13 @@ SAMPLE_ERROR = (
     "    total = sum(item['price'] * item['qty'] for item in cart)\n"
     "KeyError: 'qty'"
 )
+FOLLOWUPS = {
+    "Ask": ["Give me an example", "Explain it more simply", "Go deeper"],
+    "Summarize": ["Make it shorter", "Use bullet points", "List action items"],
+    "Write": ["Make it more formal", "Make it shorter", "Add a concrete example"],
+    "Document Q&A": ["Summarize the document", "What are the key points?", "Any numbers or dates?"],
+    "Issue Detector": ["Show the corrected code", "How do I prevent this?", "Explain it simply"],
+}
 EXAMPLES = [
     ("Explain a concept", "Ask", "Ask",
      "Explain the difference between TCP and UDP using a simple analogy."),
@@ -147,11 +173,53 @@ EXAMPLES = [
 st.markdown(
     """
     <style>
-    .block-container {max-width: 860px; padding-top: 2rem; padding-bottom: 6rem;}
-    div[data-testid="stChatMessage"] {border-radius: 12px; padding: 0.6rem 0.9rem;}
-    .stButton > button {border-radius: 10px;}
-    .mode-hint {color: #6b7280; font-size: 0.9rem; margin: -0.4rem 0 0.8rem 0;}
-    .tiny {color: #8b8f98; font-size: 0.78rem;}
+    .block-container {max-width: 880px; padding-top: 1.2rem; padding-bottom: 7rem;}
+    header[data-testid="stHeader"] {background: transparent;}
+    footer, .stDeployButton, [data-testid="stAppDeployButton"] {visibility: hidden;}
+
+    /* hero banner */
+    .hero {background: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%); color: #fff;
+           border-radius: 18px; padding: 1.2rem 1.5rem; margin-bottom: 1rem;
+           box-shadow: 0 10px 28px rgba(79, 70, 229, 0.28);}
+    .hero-title {font-size: 1.75rem; font-weight: 750; letter-spacing: -0.02em; line-height: 1.2;}
+    .hero-sub {opacity: 0.93; font-size: 0.95rem; margin-top: 0.25rem;}
+    .hero-chips {margin-top: 0.7rem;}
+    .chip {display: inline-block; background: rgba(255,255,255,0.18);
+           border: 1px solid rgba(255,255,255,0.32); color: #fff; padding: 0.15rem 0.65rem;
+           border-radius: 999px; font-size: 0.76rem; margin-right: 0.4rem;}
+    .tag {display: inline-block; background: rgba(79,70,229,0.12); color: #4F46E5;
+          padding: 0.1rem 0.55rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
+          margin-bottom: 0.3rem;}
+    .mode-hint {color: #6b7280; font-size: 0.92rem; margin: 0.1rem 0 0.7rem 0;}
+    .tiny {color: #8b8f98; font-size: 0.74rem; letter-spacing: 0.06em; margin: 0.6rem 0 0.2rem 0;}
+    .footer-note {text-align: center; color: #9ca3af; font-size: 0.75rem; margin-top: 1.5rem;}
+
+    /* chat bubbles (translucent so they work in light and dark themes) */
+    [data-testid="stChatMessage"] {border-radius: 14px; padding: 0.8rem 1rem; margin-bottom: 0.55rem;
+        background: rgba(127,127,127,0.06); border: 1px solid rgba(127,127,127,0.18);}
+    [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+        background: rgba(79,70,229,0.09); border-color: rgba(79,70,229,0.22);}
+
+    /* cards and buttons */
+    div[data-testid="stVerticalBlockBorderWrapper"] {border-radius: 14px;}
+    .stButton > button, .stDownloadButton > button {border-radius: 10px; font-weight: 500;}
+    .stButton > button[kind="primary"] {background: linear-gradient(135deg, #4F46E5, #7C3AED);
+        border: none; color: #fff;}
+    [data-testid="stChatInput"] {border-radius: 14px;}
+    [data-testid="stExpander"] {border-radius: 12px;}
+
+    /* sidebar */
+    .brand {display: flex; align-items: center; gap: 0.65rem; margin: 0.2rem 0 0.9rem 0;}
+    .brand-mark {width: 36px; height: 36px; border-radius: 11px; color: #fff; font-weight: 800;
+        background: linear-gradient(135deg, #4F46E5, #7C3AED); display: flex;
+        align-items: center; justify-content: center; font-size: 1.1rem;}
+    .brand-name {font-weight: 750; font-size: 1.08rem; letter-spacing: -0.01em;}
+    [class*="st-key-chatactive_"] button {background: rgba(79,70,229,0.16) !important;
+        border: 1px solid #4F46E5 !important; font-weight: 650;}
+
+    /* loading pulse */
+    .thinking {color: #6b7280; animation: pulse 1.2s ease-in-out infinite;}
+    @keyframes pulse {0%, 100% {opacity: 0.35;} 50% {opacity: 1;}}
     </style>
     """,
     unsafe_allow_html=True,
@@ -184,7 +252,7 @@ def load_chats():
 
 
 def save_chats():
-    if not st.session_state.get("persist", True):
+    if not st.session_state.get("persist", PERSIST_DEFAULT):
         return
     try:
         tmp = DATA_FILE.with_suffix(".tmp")
@@ -199,7 +267,7 @@ def save_chats():
 # ======================================================================================
 # State
 # ======================================================================================
-persist_initial = st.session_state.get("persist", True)
+persist_initial = st.session_state.get("persist", PERSIST_DEFAULT)
 if "chats" not in st.session_state:
     chats_loaded, current_loaded, load_notice = load_chats() if persist_initial else ({}, None, None)
     st.session_state.chats = chats_loaded
@@ -293,6 +361,15 @@ def cb_example(mode, prompt):
     add_user_message(cur(), prompt, mode, default_opts(mode))
 
 
+def cb_followup(text):
+    chat = cur()
+    last_u = next((m for m in reversed(chat["messages"]) if m["role"] == "user"), None)
+    mode_ = last_u.get("mode", "Ask") if last_u else "Ask"
+    opts_ = dict(last_u.get("opts", {})) if last_u else default_opts(mode_)
+    st.session_state.mode = mode_
+    add_user_message(chat, text, mode_, opts_)
+
+
 def cb_regenerate():
     chat = cur()
     while chat["messages"] and chat["messages"][-1]["role"] == "assistant":
@@ -326,16 +403,16 @@ def get_api_key():
 
 
 with st.sidebar:
-    st.markdown("### Text Assistant")
-    st.button("+ New chat", use_container_width=True, on_click=cb_new_chat)
+    st.markdown('<div class="brand"><div class="brand-mark">T</div>'
+                '<div class="brand-name">Text Assistant</div></div>', unsafe_allow_html=True)
+    st.button("+ New chat", type="primary", use_container_width=True, on_click=cb_new_chat)
 
     st.markdown('<span class="tiny">YOUR CHATS</span>', unsafe_allow_html=True)
     ordered = sorted(st.session_state.chats.values(), key=lambda c: c["updated"], reverse=True)
     for c in ordered[:15]:
         active = c["id"] == st.session_state.current
-        st.button(c["title"], key=f"chat_{c['id']}", use_container_width=True,
-                  type="primary" if active else "secondary",
-                  on_click=cb_switch, args=(c["id"],))
+        st.button(c["title"], key=f"{'chatactive' if active else 'chat'}_{c['id']}",
+                  use_container_width=True, on_click=cb_switch, args=(c["id"],))
     if len(ordered) > 15:
         st.caption(f"Showing the 15 most recent of {len(ordered)} chats.")
 
@@ -352,7 +429,7 @@ with st.sidebar:
         manual_temp = st.slider("Temperature", 0.0, 1.5, 0.5, 0.05, disabled=auto_temp)
         max_out = st.slider("Max answer length (tokens)", 256, 4000, 1500, 128,
                             help="Reasoning headroom is added automatically for GPT-OSS models.")
-        st.toggle("Save chats on this computer", value=True, key="persist",
+        st.toggle("Save chats on this computer", value=PERSIST_DEFAULT, key="persist",
                   help="Turn off on a shared or public deployment so chats are not written "
                        "to disk.")
         if st.session_state.save_error:
@@ -713,7 +790,7 @@ def generate_reply(chat):
     st.session_state.notice = None
     with st.chat_message("assistant"):
         ph = st.empty()
-        ph.markdown("_Thinking..._")
+        ph.markdown('<span class="thinking">Thinking...</span>', unsafe_allow_html=True)
         stream, err = open_stream(context, temperature, max_tokens, lambda s: ph.markdown(f"_{s}_"))
         if err:
             ph.empty()
@@ -761,17 +838,38 @@ def generate_reply(chat):
 # Main page
 # ======================================================================================
 chat = cur()
-st.title("Text Assistant")
-st.radio("Mode", MODES, horizontal=True, key="mode", label_visibility="collapsed")
-mode = st.session_state.mode
-st.markdown(f'<div class="mode-hint">{MODE_HINTS[mode]}</div>', unsafe_allow_html=True)
+n_msgs = len(chat["messages"])
+memory_chip = f"{n_msgs} messages remembered" if n_msgs else "Memory on"
+st.markdown(
+    f"""
+    <div class="hero">
+      <div class="hero-title">Text Assistant</div>
+      <div class="hero-sub">Ask, summarize, write, question your documents and debug errors.
+      It remembers the conversation.</div>
+      <div class="hero-chips"><span class="chip">{MODELS[model]}</span>
+      <span class="chip">{memory_chip}</span></div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-# Mode options, shown right above the conversation
+if hasattr(st, "segmented_control"):
+    st.segmented_control("Mode", MODES, key="mode", label_visibility="collapsed")
+else:
+    st.radio("Mode", MODES, horizontal=True, key="mode", label_visibility="collapsed")
+mode = st.session_state.get("mode") or "Ask"
+st.markdown(f'<div class="mode-hint"><b>{mode}</b>: {MODE_HINTS[mode]}</div>',
+            unsafe_allow_html=True)
+
+# Mode options live in a collapsed panel whose title shows the current choices
+current_choices = " | ".join(str(st.session_state.get(f"opt_{mode}_{k}", d))
+                             for k, _label, _choices, d in OPTIONS[mode])
 opts = {}
-cols = st.columns(len(OPTIONS[mode]))
-for col, (key, label, choices, default) in zip(cols, OPTIONS[mode]):
-    opts[key] = col.selectbox(label, choices, index=choices.index(default),
-                              key=f"opt_{mode}_{key}")
+with st.expander(f"Options: {current_choices}"):
+    cols = st.columns(len(OPTIONS[mode]))
+    for col, (key, label, choices, default) in zip(cols, OPTIONS[mode]):
+        opts[key] = col.selectbox(label, choices, index=choices.index(default),
+                                  key=f"opt_{mode}_{key}")
 
 # Document panel
 if mode == "Document Q&A":
@@ -808,15 +906,16 @@ if notice:
 
 # Conversation
 if not chat["messages"] and not st.session_state.needs_reply:
-    st.markdown("#### What would you like to do?")
+    st.markdown("#### How can I help today?")
+    st.caption("Pick an example to see it in action, or choose a mode above and start typing.")
     ex_cols = st.columns(2)
     for i, (title, ex_mode, _m, prompt) in enumerate(EXAMPLES):
         with ex_cols[i % 2].container(border=True):
+            st.markdown(f'<span class="tag">{ex_mode}</span>', unsafe_allow_html=True)
             st.markdown(f"**{title}**")
             st.caption(MODE_HINTS[ex_mode])
-            st.button("Try an example", key=f"ex_{i}", on_click=cb_example,
+            st.button("Try this example", key=f"ex_{i}", on_click=cb_example,
                       args=(ex_mode, prompt), use_container_width=True)
-    st.caption("Switch modes above, or just start typing below. Your chats are remembered.")
 
 for m in chat["messages"]:
     with st.chat_message(m["role"]):
@@ -824,6 +923,7 @@ for m in chat["messages"]:
             st.caption(m.get("mode", ""))
         st.markdown(m["content"])
         if m["role"] == "assistant":
+            st.caption(f"{m.get('mode', '')}  |  {len(m['content'].split())} words")
             if m.get("partial"):
                 st.caption("This answer was interrupted.")
             if m.get("sources"):
@@ -850,6 +950,18 @@ if chat["messages"] and chat["messages"][-1]["role"] == "assistant":
     a1.button("Regenerate", on_click=cb_regenerate)
     with a2.expander("Copy text"):
         st.code(chat["messages"][-1]["content"], language=None)
+
+if (not err and chat["messages"] and chat["messages"][-1]["role"] == "assistant"):
+    last_u = next((m for m in reversed(chat["messages"]) if m["role"] == "user"), None)
+    fu_mode = last_u.get("mode", "Ask") if last_u else "Ask"
+    st.markdown('<div class="tiny">QUICK FOLLOW-UPS</div>', unsafe_allow_html=True)
+    fu_cols = st.columns(len(FOLLOWUPS[fu_mode]))
+    for i, (col, text) in enumerate(zip(fu_cols, FOLLOWUPS[fu_mode])):
+        col.button(text, key=f"fu_{len(chat['messages'])}_{i}", on_click=cb_followup,
+                   args=(text,), use_container_width=True)
+
+st.markdown('<div class="footer-note">Powered by Groq. Answers can contain mistakes, so check '
+            'anything important.</div>', unsafe_allow_html=True)
 
 # Diagnostics (collapsed by default)
 with st.sidebar:
