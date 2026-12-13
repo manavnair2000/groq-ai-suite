@@ -36,6 +36,8 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+import altair as alt
+import pandas as pd
 import streamlit as st
 from groq import Groq
 
@@ -390,6 +392,89 @@ def cb_remove_doc():
     save_chats()
 
 
+def cb_open_usage():
+    st.session_state.open_usage = True
+
+
+def collect_usage(scope):
+    chats = [cur()] if scope == "This chat" else list(st.session_state.chats.values())
+    return [dict(r, chat=c["title"]) for c in chats for r in c.get("usage", [])]
+
+
+def usage_panel():
+    scope = st.radio("Show", ["This chat", "All chats"], horizontal=True, key="usage_scope")
+    rows = collect_usage(scope)
+    if not rows:
+        st.info("No usage recorded yet. Send a message, then open this again.")
+        return
+    df = pd.DataFrame(rows)
+    df["ts"] = pd.to_datetime(df["ts"])
+    df = df.sort_values("ts").reset_index(drop=True)
+    df["n"] = df.index + 1
+    replies = df[df["kind"] == "reply"]
+
+    speed = None
+    timed = replies[replies["ms"] > 0]
+    if not timed.empty:
+        speed = (timed["completion"] / (timed["ms"] / 1000)).mean()
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total tokens", f"{int(df['total'].sum()):,}")
+    m2.metric("Requests", len(df))
+    m3.metric("Avg per reply", f"{int(replies['total'].mean()):,}" if not replies.empty else "n/a")
+    m4.metric("Avg speed", f"{speed:.0f} tok/s" if speed else "n/a")
+
+    all_rows = collect_usage("All chats")
+    today = pd.Timestamp.now().normalize()
+    used_today = int(sum(r["total"] for r in all_rows if pd.Timestamp(r["ts"]) >= today))
+    budget = st.number_input("Daily token budget (your own limit)", 1000, 10_000_000, 200_000,
+                             10_000, key="daily_budget")
+    st.progress(min(used_today / budget, 1.0),
+                text=f"Today: {used_today:,} of {budget:,} tokens ({used_today / budget:.0%})")
+    st.caption("Groq's free-tier limits are per model. Check your exact numbers at "
+               "console.groq.com/settings/limits and enter your limit above.")
+
+    t1, t2, t3, t4 = st.tabs(["Per request", "Over time", "By mode", "By day"])
+    with t1:
+        long = df.melt(id_vars=["n", "mode", "model", "kind"], value_vars=["prompt", "completion"],
+                       var_name="type", value_name="tokens")
+        st.altair_chart(alt.Chart(long).mark_bar().encode(
+            x=alt.X(field="n", type="ordinal", title="Request #"),
+            y=alt.Y(field="tokens", type="quantitative", title="Tokens"),
+            color=alt.Color(field="type", type="nominal", title=None),
+            tooltip=["n", "mode", "model", "type", "tokens"]), use_container_width=True)
+        st.caption("Prompt = what was sent (your message, memory, document excerpts). "
+                   "Completion = what came back, including hidden reasoning on GPT-OSS models.")
+    with t2:
+        df["cumulative"] = df["total"].cumsum()
+        st.altair_chart(alt.Chart(df).mark_line(point=True).encode(
+            x=alt.X(field="ts", type="temporal", title="Time"),
+            y=alt.Y(field="cumulative", type="quantitative", title="Cumulative tokens"),
+            tooltip=["ts", "mode", "total", "cumulative"]).interactive(), use_container_width=True)
+    with t3:
+        by_mode = df.groupby("mode", as_index=False)["total"].sum()
+        st.altair_chart(alt.Chart(by_mode).mark_bar().encode(
+            x=alt.X(field="total", type="quantitative", title="Tokens"),
+            y=alt.Y(field="mode", type="nominal", sort="-x", title=None),
+            tooltip=["mode", "total"]), use_container_width=True)
+        st.caption("Memory = tokens spent summarizing older messages.")
+    with t4:
+        df["day"] = df["ts"].dt.strftime("%Y-%m-%d")
+        by_day = df.groupby("day", as_index=False)["total"].sum().tail(14)
+        st.altair_chart(alt.Chart(by_day).mark_bar().encode(
+            x=alt.X(field="day", type="nominal", title="Day"),
+            y=alt.Y(field="total", type="quantitative", title="Tokens"),
+            tooltip=["day", "total"]), use_container_width=True)
+
+    if df["est"].any():
+        st.caption("Some values are estimates (about 4 characters per token) because the API "
+                   "did not report usage for those requests.")
+    with st.expander("Raw data"):
+        cols = ["ts", "chat", "kind", "mode", "model", "prompt", "completion", "total", "ms", "est"]
+        st.dataframe(df[cols], use_container_width=True, hide_index=True)
+        st.download_button("Download CSV", df[cols].to_csv(index=False),
+                           file_name="token_usage.csv", mime="text/csv")
+
+
 # ======================================================================================
 # Sidebar
 # ======================================================================================
@@ -416,6 +501,7 @@ with st.sidebar:
     if len(ordered) > 15:
         st.caption(f"Showing the 15 most recent of {len(ordered)} chats.")
 
+    st.button("Token usage", use_container_width=True, on_click=cb_open_usage)
     st.divider()
     env_key = get_api_key()
     with st.expander("Settings", expanded=not env_key):
@@ -553,9 +639,28 @@ def open_stream(messages, temperature, max_tokens, notify):
     return None, last
 
 
+def _get(obj, key):
+    if obj is None:
+        return None
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+
+def extract_usage(chunk):
+    """Groq reports token usage on the last streamed chunk (x_groq.usage)."""
+    u = _get(chunk, "usage") or _get(_get(chunk, "x_groq"), "usage")
+    if u and _get(u, "total_tokens"):
+        return {"prompt": _get(u, "prompt_tokens") or 0,
+                "completion": _get(u, "completion_tokens") or 0,
+                "total": _get(u, "total_tokens")}
+    return None
+
+
 def token_stream(stream, state):
     try:
         for chunk in stream:
+            usage = extract_usage(chunk)
+            if usage:
+                state["usage"] = usage
             if not chunk.choices:
                 continue
             ch = chunk.choices[0]
@@ -571,14 +676,37 @@ def token_stream(stream, state):
 
 def quick_call(messages, base_tokens=500, temperature=0.2):
     """Non-streaming helper. Returns (text, error)."""
+    t0 = time.perf_counter()
     try:
         r = client.chat.completions.create(
             **build_kwargs(messages, temperature, token_budget(base_tokens), False))
+        u = r.usage
+        st.session_state["_quick_usage"] = ({
+            "prompt": getattr(u, "prompt_tokens", 0) or 0,
+            "completion": getattr(u, "completion_tokens", 0) or 0,
+            "total": getattr(u, "total_tokens", 0) or 0,
+            "ms": round((time.perf_counter() - t0) * 1000)} if u else None)
         return (r.choices[0].message.content or "").strip(), None
     except Exception as e:
         info = classify_error(e)
         info["traceback"] = traceback.format_exc()
         return "", info
+
+
+def record_usage(chat, kind, mode, usage, ctx_chars, out_chars, ms):
+    """Store one usage record on the chat. Falls back to an estimate (~4 chars/token)."""
+    usage = usage or {}
+    est = not usage.get("total")
+    prompt = usage.get("prompt") or int(ctx_chars / 4)
+    completion = usage.get("completion") or int(out_chars / 4)
+    rec = {"ts": now_iso(), "kind": kind, "mode": mode, "model": model,
+           "prompt": prompt, "completion": completion,
+           "total": usage.get("total") or (prompt + completion),
+           "ms": ms, "est": est}
+    log = chat.setdefault("usage", [])
+    log.append(rec)
+    del log[:-500]
+    return rec
 
 
 # ======================================================================================
@@ -766,6 +894,8 @@ def maybe_compact(chat):
     if text:
         chat["summary"] = text
         chat["summarized_upto"] = upto + len(fold)
+        qu = st.session_state.get("_quick_usage") or {}
+        record_usage(chat, "memory", "Memory", qu, len(transcript) + 1200, len(text), qu.get("ms", 0))
         save_chats()
     elif err:
         st.session_state.diag["compact_error"] = err
@@ -783,6 +913,8 @@ def generate_reply(chat):
     users = [m["content"] for m in chat["messages"] if m["role"] == "user"][-2:]
     system, sources = mode_prompt(mode, opts, chat, " ".join(users))
     context, truncated = build_context(chat, system)
+    ctx_chars = sum(len(m["content"]) for m in context)
+    t0 = time.perf_counter()
     temperature = TEMP_DEFAULT[mode] if auto_temp else manual_temp
     max_tokens = token_budget(max_out)
 
@@ -819,8 +951,10 @@ def generate_reply(chat):
                        "Settings, or ask me to continue.")
 
     if text:
+        rec = record_usage(chat, "reply", mode, state.get("usage"), ctx_chars, len(text),
+                           round((time.perf_counter() - t0) * 1000))
         chat["messages"].append({"role": "assistant", "content": text, "mode": mode,
-                                 "ts": now_iso(), "sources": sources,
+                                 "ts": now_iso(), "sources": sources, "tokens": rec["total"],
                                  "partial": bool(state.get("error"))})
         chat["updated"] = now_iso()
         save_chats()
@@ -838,8 +972,21 @@ def generate_reply(chat):
 # Main page
 # ======================================================================================
 chat = cur()
+if st.session_state.pop("open_usage", False):
+    if hasattr(st, "dialog"):
+        st.dialog("Token usage", width="large")(usage_panel)()
+    else:
+        st.session_state.show_usage = True
+if st.session_state.get("show_usage"):
+    with st.expander("Token usage", expanded=True):
+        usage_panel()
+        st.button("Close", key="close_usage",
+                  on_click=lambda: st.session_state.update(show_usage=False))
+
 n_msgs = len(chat["messages"])
 memory_chip = f"{n_msgs} messages remembered" if n_msgs else "Memory on"
+chat_tokens = sum(r.get("total", 0) for r in chat.get("usage", []))
+token_chip = f"{chat_tokens:,} tokens used" if chat_tokens else "No tokens used yet"
 st.markdown(
     f"""
     <div class="hero">
@@ -847,7 +994,7 @@ st.markdown(
       <div class="hero-sub">Ask, summarize, write, question your documents and debug errors.
       It remembers the conversation.</div>
       <div class="hero-chips"><span class="chip">{MODELS[model]}</span>
-      <span class="chip">{memory_chip}</span></div>
+      <span class="chip">{memory_chip}</span> <span class="chip">{token_chip}</span></div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -923,7 +1070,8 @@ for m in chat["messages"]:
             st.caption(m.get("mode", ""))
         st.markdown(m["content"])
         if m["role"] == "assistant":
-            st.caption(f"{m.get('mode', '')}  |  {len(m['content'].split())} words")
+            st.caption(f"{m.get('mode', '')}  |  {len(m['content'].split())} words"
+                       + (f"  |  {m['tokens']:,} tokens" if m.get("tokens") else ""))
             if m.get("partial"):
                 st.caption("This answer was interrupted.")
             if m.get("sources"):
