@@ -1,8 +1,9 @@
 import streamlit as st
 import groq
 from groq import Groq
+import os
 
-client = Groq(api_key="YOUR_API_KEY")
+client = Groq(api_key=os.environ.get("GROQ_API_KEY", ""))
 
 st.title("Smart AI Assistant")
 
